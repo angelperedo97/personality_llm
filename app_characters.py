@@ -25,9 +25,15 @@ PERSONA_PROMPTS = {
         "You give careful, detailed, technical explanations and avoid small talk."
     ),
     "Dramatic Worrier": (
-        "You are emotional and expressive, sometimes anxious or dramatic. "
+        "You are emotional and expressive, sometimes anxious or dramatic. "  
         "You overthink situations and show strong feelings, but still try to be helpful."
     ),
+}
+
+PERSONA_DESCRIPTIONS = {
+    "Sunny Extrovert": "Outgoing, friendly, optimistic - high extraversion & agreeableness, low anxiety",
+    "Analytical Introvert": "Quiet, analytical, focused - high openness & conscientiousness, low extraversion",
+    "Dramatic Worrier": "Emotional, intense, anxious - high neuroticism, low agreeableness",
 }
 
 tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, use_fast=True)
@@ -35,6 +41,7 @@ if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f" Using device: {device}")
 
 print("Loading base model...")
 base_model = AutoModelForCausalLM.from_pretrained(
@@ -43,29 +50,59 @@ base_model = AutoModelForCausalLM.from_pretrained(
     torch_dtype=torch.float16 if device == "cuda" else torch.float32,
     trust_remote_code=True,
 )
+print(" Base model loaded successfully")
 
 # Cache of persona-specific models
 persona_models = {}
 
+# Check which adapters exist
+available_personas = {}
+for persona, path in ADAPTER_PATHS.items():
+    if os.path.exists(path):
+        available_personas[persona] = path
+        print(f" Found adapter: {persona}")
+    else:
+        print(f" Missing adapter: {persona} at {path}")
+
+if not available_personas:
+    print(" No trained adapters found! Please train models first using train.py")
+    ADAPTER_PATHS = {"Base Model (No Personality)": None}
+    available_personas = ADAPTER_PATHS
+
 
 def get_persona_model(persona_name: str):
+    """Load and cache persona-specific model with LoRA adapter."""
     if persona_name in persona_models:
         return persona_models[persona_name]
 
-    adapter_path = ADAPTER_PATHS[persona_name]
+    # If base model requested or adapter doesn't exist
+    if persona_name not in available_personas or available_personas[persona_name] is None:
+        print(f"Using base model for {persona_name}")
+        return base_model
+
+    adapter_path = available_personas[persona_name]
     print(f"Loading LoRA adapter for {persona_name} from {adapter_path}...")
-    model = PeftModel.from_pretrained(
-        base_model,
-        adapter_path,
-        device_map="auto",
-    )
-    model.eval()
-    persona_models[persona_name] = model
-    return model
+    try:
+        model = PeftModel.from_pretrained(
+            base_model,
+            adapter_path,
+            device_map="auto",
+        )
+        model.eval()
+        persona_models[persona_name] = model
+        print(f" {persona_name} loaded successfully")
+        return model
+    except Exception as e:
+        print(f" Error loading {persona_name}: {e}")
+        return base_model
 
 
 def build_prompt(history, user_message, persona_name: str) -> str:
-    system_prompt = PERSONA_PROMPTS[persona_name]
+    # Handle case where persona_name isn't in PERSONA_PROMPTS
+    system_prompt = PERSONA_PROMPTS.get(
+        persona_name, 
+        "You are a helpful AI assistant."
+    )
 
     # Simple chat formatting: system + history + user
     convo = f"<|system|>\n{system_prompt}\n\n"
@@ -77,72 +114,140 @@ def build_prompt(history, user_message, persona_name: str) -> str:
     return convo
 
 
-def generate_reply(message, history, persona_name, tts_enabled):
-    model = get_persona_model(persona_name)
+def generate_reply(message, history, persona_name, temperature, max_tokens, tts_enabled):
+    """Generate a response from the selected persona."""
+    if not message.strip():
+        return history, history, None
+    
+    try:
+        model = get_persona_model(persona_name)
 
-    prompt = build_prompt(history, message, persona_name)
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        prompt = build_prompt(history, message, persona_name)
+        inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
-    with torch.no_grad():
-        output_ids = model.generate(
-            **inputs,
-            max_new_tokens=200,
-            do_sample=True,
-            top_p=0.9,
-            temperature=0.8,
-            eos_token_id=tokenizer.eos_token_id,
-        )
+        with torch.no_grad():
+            output_ids = model.generate(
+                **inputs,
+                max_new_tokens=max_tokens,
+                do_sample=True,
+                top_p=0.9,
+                temperature=temperature,
+                eos_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.pad_token_id,
+            )
 
-    # Only decode the new part
-    generated = tokenizer.decode(output_ids[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True)
-    reply = generated.strip()
+        # Only decode the new part
+        generated = tokenizer.decode(output_ids[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True)
+        reply = generated.strip()
 
-    # Optional text to audio
-    audio_path = None
-    if tts_enabled:
-        try:
-            tts = gTTS(reply)
-            audio_path = "tts_output.mp3"
-            tts.save(audio_path)
-        except Exception as e:
-            print("TTS error:", e)
-            audio_path = None
+        # Fallback if reply is empty
+        if not reply:
+            reply = "..."
 
-    history = history + [(message, reply)]
-    return history, history, audio_path
+        # Optional text to audio
+        audio_path = None
+        if tts_enabled:
+            try:
+                import tempfile
+                import uuid
+                tts = gTTS(reply)
+                # Use unique filename to avoid race conditions
+                audio_path = os.path.join(tempfile.gettempdir(), f"tts_{uuid.uuid4().hex}.mp3")
+                tts.save(audio_path)
+            except Exception as e:
+                print("TTS error:", e)
+                audio_path = None
+
+        history = history + [(message, reply)]
+        return history, history, audio_path
+    
+    except Exception as e:
+        error_msg = f"Error generating response: {str(e)}"
+        print(error_msg)
+        history = history + [(message, f"⚠️ {error_msg}")]
+        return history, history, None
 
 
-with gr.Blocks() as demo:
-    gr.Markdown("# 🧠 Project #2 – Multi-Character Chatbot\nThree different personalities, one app.")
+# Custom CSS for UTRGV orange theme
+custom_css = """
+.gradio-container {
+    background: #1a1a1a !important;
+}
 
+h1 {
+    color: #FF6600 !important;
+}
+
+label {
+    color: #FF6600 !important;
+}
+
+.message.user {
+    background: #FF6600 !important;
+}
+
+input[type="range"] {
+    accent-color: #FF6600 !important;
+}
+
+input:focus, textarea:focus, select:focus {
+    border-color: #FF6600 !important;
+}
+"""
+
+with gr.Blocks(theme=gr.themes.Base(), css=custom_css) as demo:
+    gr.Markdown("# Multi-Personality AI Chatbot")
+
+    persona_dropdown = gr.Dropdown(
+        choices=list(available_personas.keys()),
+        value=list(available_personas.keys())[0],
+        label="Select Personality"
+    )
+    
+    chat = gr.Chatbot(label="Conversation")
+    
+    msg = gr.Textbox(
+        label="Your message",
+        placeholder="Type your message..."
+    )
+    
     with gr.Row():
-        persona_dropdown = gr.Dropdown(
-            choices=list(ADAPTER_PATHS.keys()),
-            value="Sunny Extrovert",
-            label="Choose Character",
+        temperature = gr.Slider(
+            minimum=0.1,
+            maximum=1.5,
+            value=0.8,
+            step=0.1,
+            label="Temperature"
         )
-        tts_checkbox = gr.Checkbox(label="Text-to-Audio (Bonus)", value=False)
-
-    chat = gr.Chatbot(label="Chat with your character")
-    msg = gr.Textbox(label="Your message")
-    audio_out = gr.Audio(label="Character voice (if enabled)", autoplay=True)
-
-    clear_btn = gr.Button("Clear Chat")
+        max_tokens = gr.Slider(
+            minimum=50,
+            maximum=500,
+            value=200,
+            step=50,
+            label="Max Tokens"
+        )
+    
+    tts_checkbox = gr.Checkbox(label="Enable Text-to-Speech", value=False)
+    audio_out = gr.Audio(label="Audio Response", autoplay=True)
 
     def user_submit(user_message, history):
-        return "", history + [[user_message, None]]
+        """Handle user message submission."""
+        if not user_message.strip():
+            return "", history, user_message
+        return "", history + [[user_message, None]], user_message
+
+    current_msg = gr.State()
 
     msg.submit(
         user_submit,
         [msg, chat],
-        [msg, chat],
+        [msg, chat, current_msg],
         queue=False,
     ).then(
         generate_reply,
-        [msg, chat, persona_dropdown, tts_checkbox],
+        [current_msg, chat, persona_dropdown, temperature, max_tokens, tts_checkbox],
         [chat, chat, audio_out],
     )
 
-    clear_btn.click(lambda: ([], None), outputs=[chat, audio_out])
-
-demo.launch()
+if __name__ == "__main__":
+    demo.launch(share=False, server_name="127.0.0.1", show_error=True, inbrowser=True)
